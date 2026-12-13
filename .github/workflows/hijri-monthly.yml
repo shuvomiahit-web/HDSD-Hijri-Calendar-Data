@@ -1,0 +1,73 @@
+name: Synchronize Hijri month starts
+
+on:
+  schedule:
+    - cron: '23 13 * * *'
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Check the published month against the live sources without writing
+        type: boolean
+        default: true
+
+permissions: {}
+concurrency:
+  group: hijri-publication
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      deploy: ${{ steps.site.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: Retrieve and validate month evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+        run: |
+          if [[ "$VERIFY_ONLY" == true ]]; then
+            unset GITHUB_TOKEN
+            node sync/hijri-monthly-sync.mjs --verify
+          else
+            node sync/hijri-monthly-sync.mjs
+          fi
+      - id: site
+        if: ${{ !inputs.verify_only }}
+        name: Stage the public JSON files if Pages needs an update
+        run: |
+          live=$(curl -fsS --max-time 12 'https://shuvomiahit-web.github.io/HDSD-Hijri-Calendar-Data/current.json' | jq -r .contentHash) || live=''
+          current=$(jq -r .contentHash current.json)
+          if [[ "$live" == "$current" && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then exit 0; fi
+          mkdir -p site
+          cp -r current.json versions evidence site/
+          echo 'deploy=true' >> "$GITHUB_OUTPUT"
+      - if: steps.site.outputs.deploy == 'true'
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        with:
+          path: site
+
+  deploy:
+    needs: sync
+    if: needs.sync.outputs.deploy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
