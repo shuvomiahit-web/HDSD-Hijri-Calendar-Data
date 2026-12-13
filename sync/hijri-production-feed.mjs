@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { assessMonthEvidence } from "./al-hilaal-month-evidence.mjs";
-import { instant, isoDayMillis } from "./al-ihsan-hijri.mjs";
+import { alHilaalReportUrl, assessMonthEvidence } from "./al-hilaal-month-evidence.mjs";
+import { instant, isoDayMillis } from "./hijri-source-dates.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 const dayMs = 86_400_000;
@@ -10,72 +10,54 @@ const dataRepository = "shuvomiahit-web/HDSD-Hijri-Calendar-Data";
 const validatedTrees = new WeakSet();
 const boguraPolicy = "bogura-apparent-sunset-v1";
 
-export async function retrieveMonthEvidence({ month, primaryUrl, secondaryUrl, approval, history, fetchPage = fetch }) {
-  if (approval?.alHilaal !== true || (secondaryUrl && approval?.alIhsan !== true)) throw new Error("Source retrieval is disabled");
-  const urls = [
-    checkedSource(primaryUrl, "al-hilaal.net", /^\/moon-report-[a-z0-9-]+\/?$/),
-    secondaryUrl && checkedSource(secondaryUrl, "al-ihsan.net", /^\/details\/[^/]+\/\d+\/?$/),
-  ];
-  const pages = await Promise.all(urls.map(async url => {
-    if (!url) return null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      let response;
-      try {
-        response = await fetchPage(url, { redirect: "error", signal: AbortSignal.timeout(8_000),
-          headers: { Accept: "text/html", "User-Agent": "HDSD-Hijri-calendar-sync" } });
-      } catch {
-        if (attempt === 1) return null;
-        await new Promise(resolve => setTimeout(resolve, 1_000));
-        continue;
-      }
-      if (!response.ok) {
-        await response.body?.cancel();
-        if (response.status < 500 || response.headers.has("Retry-After") || attempt === 1) return null;
-        await new Promise(resolve => setTimeout(resolve, 1_000));
-        continue;
-      }
-      if (response.headers.get("content-type")?.split(";")[0] !== "text/html" || !response.body) {
-        await response.body?.cancel();
-        return null;
-      }
-      let bytes = 0;
-      const chunks = [];
-      try {
-        for await (const chunk of response.body) {
-          bytes += chunk.byteLength;
-          if (bytes > 512_000) return null;
-          chunks.push(chunk);
-        }
-      } catch {
-        return null;
-      }
-      return { url, retrievedAt: new Date().toISOString(), html: Buffer.concat(chunks).toString("utf8") };
-    }
-    return null;
-  }));
-  const decision = assessMonthEvidence(month, ...pages, history);
-  const [primary, secondary] = decision.evidence;
-  if (approval.primaryAuthoritative === true && primary.status === "parsed" && secondary.status === "missing" &&
-      decision.status === "pending-evidence-review") {
-    return { ...decision, status: "authoritative-primary", evidence: [primary],
-      candidate: { hijriYear: month.year, hijriMonth: month.month, firstGregorianDaytime: primary.firstGregorianDaytime } };
-  }
-  return decision;
+export async function retrieveMonthEvidence({ month, primaryUrl, approval, history, fetchPage = fetch, clock = () => new Date() }) {
+  if (approval?.alHilaal !== true) throw new Error("Source retrieval is disabled");
+  const url = alHilaalReportUrl(primaryUrl);
+  const page = await fetchReport(url, fetchPage, clock);
+  return assessMonthEvidence(month, page, history);
 }
 
-function checkedSource(value, host, route) {
-  const url = new URL(value);
-  if (url.origin !== `https://${host}` || url.username || url.password ||
-      url.search || url.hash || !route.test(url.pathname)) throw new Error("Unapproved evidence URL");
-  return url.href;
+async function fetchReport(url, fetchPage, clock) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let response;
+    try {
+      response = await fetchPage(url, { redirect: "error", signal: AbortSignal.timeout(8_000),
+        headers: { Accept: "text/html", "User-Agent": "HDSD-Hijri-calendar-sync" } });
+    } catch {
+      if (attempt === 1) return null;
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+      continue;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status < 500 || response.headers.has("Retry-After") || attempt === 1) return null;
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+      continue;
+    }
+    if (response.headers.get("content-type")?.split(";")[0] !== "text/html" || !response.body) {
+      await response.body?.cancel();
+      return null;
+    }
+    let bytes = 0;
+    const chunks = [];
+    try {
+      for await (const chunk of response.body) {
+        bytes += chunk.byteLength;
+        if (bytes > 512_000) return null;
+        chunks.push(chunk);
+      }
+    } catch {
+      return null;
+    }
+    return { url, retrievedAt: clock().toISOString(), html: Buffer.concat(chunks).toString("utf8") };
+  }
+  return null;
 }
 
 // Return normalized files for one compare-and-swap Git commit. The caller must publish
 // against the exact fetched commit and never force-update the data repository.
 export function stageProductionPublication({ read, expectedVersion, policy, decisions, authorization, action = "publish" }) {
-  if (!authorization?.policyId || authorization.policyId !== policy?.id ||
-      (authorization.documentaryPublication !== true &&
-        (authorization.alHilaal !== true || (authorization.alIhsan !== true && authorization.primaryAuthoritative !== true)))) throw new Error("Production publication is disabled");
+  if (authorization?.alHilaal !== true || authorization.policyId !== policy?.id) throw new Error("Production publication is disabled");
   if (!["publish", "override", "clear-override"].includes(action) || !Array.isArray(decisions)) {
     throw new Error("Invalid publication action");
   }
@@ -104,23 +86,20 @@ export function stageProductionPublication({ read, expectedVersion, policy, deci
   if (!Number.isSafeInteger(version) || read(`versions/${version}.json`) !== null) throw new Error("Publication version unavailable");
   const keyOf = (year, month) => `${year}-${month}`;
   const months = new Map((payloadBefore?.months ?? []).map(row => [keyOf(row.hijriYear, row.hijriMonth), row]));
-  const crossChecks = { ...payloadBefore?.crossChecks };
   const seen = new Set();
   for (const decision of decisions) {
     const { hijriYear, hijriMonth, firstGregorianDaytime, evidence, status, authorizationReference } = decision;
     const key = keyOf(hijriYear, hijriMonth);
-    const primaryOnly = authorization.primaryAuthoritative === true && status === "authoritative-primary";
     if (!Number.isInteger(hijriYear) || hijriYear < 1 || !Number.isInteger(hijriMonth) || hijriMonth < 1 ||
-        hijriMonth > 12 || seen.has(key) || (!primaryOnly && status !== "matched-unverified" && status !== "pending-correction-review") ||
-        evidence?.length !== (primaryOnly ? 1 : 2) || evidence[0].source !== "al-hilaal" || (!primaryOnly && evidence[1].source !== "al-ihsan") ||
+        hijriMonth > 12 || seen.has(key) || status !== "authoritative-primary" ||
+        evidence?.length !== 1 || evidence[0].source !== "al-hilaal" ||
         evidence.some(row => row.status !== "parsed" || row.firstGregorianDaytime !== firstGregorianDaytime ||
           instant(row.retrievedAt) > now)) throw new Error("Unresolved or duplicate month evidence");
     seen.add(key);
     isoDayMillis(firstGregorianDaytime);
-    const reference = checkedSource(evidence[0].url, "al-hilaal.net", /^\/moon-report-[a-z0-9-]+\/?$/);
-    const secondary = primaryOnly ? undefined : checkedSource(evidence[1].url, "al-ihsan.net", /^\/details\/[^/]+\/\d+\/?$/);
+    const reference = alHilaalReportUrl(evidence[0].url);
     const prior = months.get(key);
-    if (prior?.gregorianStart === firstGregorianDaytime && prior.reference === reference && crossChecks[key] === secondary) continue;
+    if (prior?.gregorianStart === firstGregorianDaytime && prior.reference === reference) continue;
     if ((prior || action !== "publish") && !/^[a-zA-Z0-9._-]{1,100}$/.test(authorizationReference ?? "")) {
       throw new Error("Correction or emergency change requires a public authorization reference");
     }
@@ -128,8 +107,6 @@ export function stageProductionPublication({ read, expectedVersion, policy, deci
       authority, reference, publishedAt: now.toISOString(), verifiedAt: now.toISOString(),
       verifiedBy: "approved-hijri-publication", supersedesVersion: prior ? expectedVersion : null,
       correctionReference: prior ? authorizationReference : null });
-    if (secondary) crossChecks[key] = secondary;
-    else delete crossChecks[key];
   }
   const rows = [...months.values()].sort((a, b) => (a.hijriYear - b.hijriYear) * 12 + a.hijriMonth - b.hijriMonth);
   if (rows.length === 0 || rows.length > 120 || (action !== "publish" && decisions.length === 0)) throw new Error("Missing publication evidence");
@@ -147,20 +124,16 @@ export function stageProductionPublication({ read, expectedVersion, policy, deci
     if (key !== keyOf(latest.hijriYear, latest.hijriMonth) || !evidence) throw new Error("Unverified current-month cutoff");
     const dayOffset = (isoDayMillis(evidence.date) - isoDayMillis(latest.gregorianStart)) / dayMs;
     if (dayOffset < 0 || dayOffset > 28) throw new Error("Open-month coverage cannot include day 30");
-    const fromMonthStart = evidence.basis === "confirmed-month-start-minimum";
-    if (fromMonthStart ? policy.id !== boguraPolicy || dayOffset !== 28 || ![crossChecks[key], latest.reference].includes(evidence.reference) ||
-        latest.gregorianStart > bangladeshDate.format(now) : evidence.date > bangladeshDate.format(now)) {
+    if (evidence.basis !== "confirmed-month-start-minimum" || policy.id !== boguraPolicy || dayOffset !== 28 ||
+        latest.reference !== evidence.reference || latest.gregorianStart > bangladeshDate.format(new Date(now.getTime() + dayMs))) {
       throw new Error("Unverified current-month cutoff");
     }
-    normalizedPolicy.evidencedThrough = { [key]: {
-      date: evidence.date, reference: fromMonthStart && evidence.reference === latest.reference ? latest.reference : checkedSource(evidence.reference, "al-ihsan.net", /^(?:\/|\/details\/[^/]+\/\d+\/?)$/),
-      ...(fromMonthStart && { basis: evidence.basis }),
-    } };
+    normalizedPolicy.evidencedThrough = { [key]: { date: evidence.date, reference: latest.reference, basis: evidence.basis } };
   }
   if (action === "publish" && payloadBefore && JSON.stringify(rows) === JSON.stringify(payloadBefore.months) &&
       JSON.stringify(normalizedPolicy) === JSON.stringify(payloadBefore.policy)) return null;
   const payload = JSON.stringify({ schemaVersion: 1, version, previousVersion: expectedVersion,
-    months: rows, crossChecks, policy: normalizedPolicy });
+    months: rows, policy: normalizedPolicy });
   const head = { schemaVersion: 1, status: "published", version, contentHash: digest(payload), overrideActive: action === "override" };
   const snapshot = { ...head, synthetic: false, action, payload };
   const files = Object.freeze({

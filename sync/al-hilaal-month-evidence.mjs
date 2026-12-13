@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { decode, hijriMonthNumber, instant, isoDayMillis, latinDigits, normalize, parseBengaliGregorian } from "./al-ihsan-hijri.mjs";
+import { decode, hijriMonthNumber, instant, isoDayMillis, latinDigits, normalize, parseBengaliGregorian } from "./hijri-source-dates.mjs";
 
 const DAY_MS = 86_400_000;
 const WEEKDAYS = new Map([
@@ -25,19 +25,18 @@ function exactlyOne(rows) {
   return rows[0];
 }
 
-function sourceUrl(value, source) {
+export function alHilaalReportUrl(value) {
   const url = new URL(value);
-  const route = source === "al-hilaal" ? /^\/moon-report-[a-z\d-]+\/?$/ : /^\/details\/[^/]+\/\d+\/?$/;
-  if (url.origin !== `https://${source}.net` || url.username || url.password || url.search || url.hash || !route.test(url.pathname)) {
+  const route = /^\/moon-report-[a-z\d-]+\/?$/;
+  if (url.origin !== "https://al-hilaal.net" || url.username || url.password || url.search || url.hash || !route.test(url.pathname)) {
     throw new Error("Expected a canonical source report URL");
   }
   return url.href;
 }
 
-function alHilaal(html, year, month, rememberDeclaration) {
+function alHilaal(html, year, month) {
   const paragraph = exactlyOne([...html.matchAll(/<p\b[^>]*\bclass=["'][^"']*\bfinal_results\b[^"']*["'][^>]*>([\s\S]*?)<\/p>/gi)]);
   const declaration = plainText(paragraph[1]);
-  rememberDeclaration(declaration);
   const title = exactlyOne([...html.matchAll(/<title>([^<]+)<\/title>/gi)])[1];
   if (!new RegExp(`\\b${year} হিজর[িী]র`, "u").test(digits(title))) throw new Error("Report Hijri year mismatch");
   const statement = digits(declaration);
@@ -56,65 +55,31 @@ function alHilaal(html, year, month, rememberDeclaration) {
     dateBasis: "declared-weekday-and-sighting-evening" };
 }
 
-function alIhsan(html, year, month, rememberDeclaration) {
-  const body = exactlyOne([...html.matchAll(/<div\b[^>]*\bid=["']art-body["'][^>]*>([\s\S]*?)<\/div>/gi)])[1];
-  const paragraphs = [...body.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)].map(row => plainText(row[1]));
-  const declaration = exactlyOne(paragraphs.filter(line => /(?:১\s*লা|পহেলা)\s+তারিখ/u.test(normalize(line))));
-  rememberDeclaration(declaration);
-  const context = paragraphs.map(digits).join(" ");
-  if (!new RegExp(`\\b${year} হিজর[িী]`, "u").test(context) ||
-      !/মাজলিসু রুই[য়য়]+াতিল হিলাল/u.test(context)) {
-    throw new Error("Announcement year or source attribution missing");
-  }
-  const statement = digits(declaration);
-  const date = exactlyOne([...statement.matchAll(/\((\d{1,2}) ([\p{L}\p{M}]+)\s*,?\s*(\d{4})\s*খৃ[:ঃ.]?\)/gu)]);
-  const monthName = /\)\s+(?:পবিত্র )?(.+?)(?: শরীফ)? মাস(?:ের| উনার) (?:1\s*লা|পহেলা) তারিখ/u.exec(statement)?.[1];
-  if (!monthName || hijriMonthNumber(monthName) !== month) throw new Error("Announcement Hijri month mismatch");
-  return { declaration, firstGregorianDaytime: parseBengaliGregorian(date[1], date[2], date[3]),
-    dateBasis: "explicit-gregorian-first-day" };
-}
-
-function readEvidence(input, source, parse, { year, month }) {
-  if (!input) return { source, status: "missing" };
-  let url;
-  let retrievedAt;
-  let declaration;
+export function assessMonthEvidence({ year, month }, report, history = []) {
+  if (!Number.isInteger(year) || year < 1 || year > 9999 ||
+      !Number.isInteger(month) || month < 1 || month > 12 ||
+      history.some(row => row.hijriYear !== year || row.hijriMonth !== month)) throw new Error("Invalid month history");
+  if (!report) return { status: "pending-evidence-review", evidence: [], candidate: null, history };
+  let primary;
   try {
-    url = sourceUrl(input.url, source);
-    retrievedAt = instant(input.retrievedAt).toISOString();
-    if (typeof input.html !== "string" || Buffer.byteLength(input.html) > 512_000) throw new Error("Invalid evidence HTML size");
-    const result = parse(input.html, year, month, text => { declaration = text; });
-    return { source, url, retrievedAt, status: "parsed", ...result };
+    const url = alHilaalReportUrl(report.url);
+    const retrievedAt = instant(report.retrievedAt).toISOString();
+    if (typeof report.html !== "string" || Buffer.byteLength(report.html) > 512_000) throw new Error("Invalid HTML size");
+    primary = { source: "al-hilaal", url, retrievedAt, status: "parsed", ...alHilaal(report.html, year, month) };
   } catch (error) {
-    return { source, url, retrievedAt, declaration, status: "ambiguous", reason: error.message };
+    return { status: "pending-evidence-review", evidence: [{ status: "ambiguous", reason: error.message }], candidate: null, history };
   }
-}
-
-export function assessMonthEvidence(monthId, primaryReport, secondaryAnnouncement, history = []) {
-  if (!Number.isInteger(monthId.year) || monthId.year < 1 || monthId.year > 9999 ||
-      !Number.isInteger(monthId.month) || monthId.month < 1 || monthId.month > 12 ||
-      history.some(row => row.hijriYear !== monthId.year || row.hijriMonth !== monthId.month)) throw new Error("Invalid month history");
-  const primary = readEvidence(primaryReport, "al-hilaal", alHilaal, monthId);
-  const secondary = readEvidence(secondaryAnnouncement, "al-ihsan", alIhsan, monthId);
   const previous = history.at(-1);
-  const stale = [primary, secondary].some((row, i) => {
-    const prior = history.findLast(revision => revision.evidence[i].retrievedAt)?.evidence[i];
-    return row.retrievedAt && prior && row.retrievedAt < prior.retrievedAt;
-  });
-  if (stale) return { status: "pending-stale-evidence", history, evidence: [primary, secondary], candidate: null };
-  const agrees = primary.status === "parsed" && secondary.status === "parsed" &&
-    primary.firstGregorianDaytime === secondary.firstGregorianDaytime;
-  const digest = createHash("sha256").update(JSON.stringify([primary, secondary].map(
-    ({ retrievedAt, ...record }) => record,
-  ))).digest("hex");
+  if (previous && primary.retrievedAt < previous.evidence[0].retrievedAt) {
+    return { status: "pending-stale-evidence", evidence: [primary], candidate: null, history };
+  }
+  const { retrievedAt, ...record } = primary;
+  const digest = createHash("sha256").update(JSON.stringify(record)).digest("hex");
   if (previous?.digest === digest) return { ...previous, history, unchanged: true };
-  const changedStart = agrees && !!history.findLast(row => row.candidate &&
-    row.candidate.firstGregorianDaytime !== primary.firstGregorianDaytime);
-  const status = !agrees ? "pending-evidence-review" : changedStart ? "pending-correction-review" : "matched-unverified";
-  const candidate = status === "matched-unverified" ?
-    { hijriYear: monthId.year, hijriMonth: monthId.month, firstGregorianDaytime: primary.firstGregorianDaytime,
-      verification: "unverified" } : null;
-  const revision = { revision: (previous?.revision ?? 0) + 1, previousRevision: previous?.revision ?? null,
-    hijriYear: monthId.year, hijriMonth: monthId.month, digest, status, evidence: [primary, secondary], candidate };
+  const changed = history.some(row => row.candidate && row.candidate.firstGregorianDaytime !== primary.firstGregorianDaytime);
+  const status = changed ? "pending-correction-review" : "authoritative-primary";
+  const candidate = changed ? null : { hijriYear: year, hijriMonth: month, firstGregorianDaytime: primary.firstGregorianDaytime };
+  const revision = { hijriYear: year, hijriMonth: month, digest, status, evidence: [primary], candidate,
+    revision: (previous?.revision ?? 0) + 1, previousRevision: previous?.revision ?? null };
   return { ...revision, history: [...history, revision] };
 }
